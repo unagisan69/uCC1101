@@ -21,7 +21,7 @@ from array import array
 from machine import Pin
 import cc1101_driver as drv
 
-FW_VERSION = "2.1.0"
+FW_VERSION = "2.2.0"
 RING_WORDS = 2048            # 8 KiB DMA ring, must be a power of two
 RING_BITS = 13               # log2(RING_WORDS * 4)
 MASK = RING_WORDS - 1
@@ -31,6 +31,10 @@ DREQ_PIO0_RX0 = 4
 MAX_PULSES = 1024
 MAX_TX_WORDS = 8192
 MAX_TX_US = 4_000_000
+
+
+def valid_freq(f):
+    return (300 <= f <= 348) or (387 <= f <= 464) or (779 <= f <= 928)
 
 
 def out(x):
@@ -238,6 +242,18 @@ class Radio:
             st[2] = st[4]
 
     # ---- commands -----------------------------------------------------
+    def set_freq(self, m):
+        f = float(m.get('freq', 433.92))
+        if not valid_freq(f):
+            raise ValueError('frequency outside CC1101 bands')
+        was_rx = self.rx_active
+        self.r.idle()
+        self.r.set_freq(f)
+        if was_rx:
+            self.r.rx()
+            self.skip_to_now()
+        out({'event': 'freq', 'freq': f})
+
     def info(self):
         out({'event': 'info', 'model': 'RP2040+CC1101', 'fw': FW_VERSION,
              'profile': drv.PROFILE_ID, 'freq': self.r.freq_mhz,
@@ -246,8 +262,8 @@ class Radio:
 
     def rx_start(self, m):
         f = float(m.get('freq', 433.92))
-        if abs(f - 433.92) > 0.5:
-            raise ValueError('profile is fixed to 433.92 MHz +/- 0.5')
+        if not valid_freq(f):
+            raise ValueError('frequency outside CC1101 bands')
         self.squelch = float(m.get('squelch', self.squelch))
         self.min_pulses = int(m.get('min_pulses', self.min_pulses))
         self.st[3] = int(m.get('min_us', self.st[3]))
@@ -339,8 +355,12 @@ class Radio:
         if m.get('profile', drv.PROFILE_ID) != drv.PROFILE_ID:
             raise ValueError('capture profile does not match firmware profile')
         f = float(m.get('freq', 433.92))
-        if abs(f - 433.92) > 0.5:
-            raise ValueError('profile is fixed to 433.92 MHz +/- 0.5')
+        if not valid_freq(f):
+            raise ValueError('frequency outside CC1101 bands')
+        restore = m.get('restore_freq')
+        restore = float(restore) if restore is not None else None
+        if restore is not None and not valid_freq(restore):
+            raise ValueError('restore frequency outside CC1101 bands')
         if power not in drv.POWER_TABLE:
             raise ValueError('power_dbm must be one of %s' % sorted(drv.POWER_TABLE))
         if not pulses:
@@ -408,6 +428,8 @@ class Radio:
             if sm1:
                 self._release_gdo0(sm1)
             r.idle()
+            if restore is not None:
+                r.set_freq(restore)
             r.set_patable(0x00)
             Pin(2, Pin.IN)
             if was_rx:
@@ -428,6 +450,8 @@ def handle(radio, m):
         radio.rx_start(m)
     elif c == 'status':
         radio.status()
+    elif c == 'set_freq':
+        radio.set_freq(m)
     elif c == 'sweep':
         radio.sweep(m)
     elif c == 'tx_check':

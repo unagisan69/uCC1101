@@ -24,17 +24,42 @@ RX bandwidth (AGC target 42 dB, no frequency offset compensation), CC1101 asynch
 - **TX check**: enters TX with the PA table set to 0x00 (nothing radiated),
   confirms GDO0 is an input of the CC1101 in TX, and loops the PIO output back
   into the capture state machine to measure timing error.
-- **Replay**: transmits the selected burst (mark/space µs) at the chosen power
-  and repeat count after a confirmation dialog. Only replay captures of
-  devices you own or are authorized to control.
+- **Replay**: transmits the selected burst (mark/space µs) immediately at the
+  chosen frequency, power and repeat count. The **TX freq MHz** field defaults
+  to 433.92; it is reset to 433.92 after every replay and the dongle is retuned
+  to the default when the transmission finishes.
 
 - **Library tab**: lists the saved captures in `~/CC1101-Captures/`, previews
-  each burst, and replays a selected burst (same confirmation, power and repeat
-  settings as the Live tab). Only captures with this exact profile and frequency
+  each burst, and replays a selected burst (press **Enter** or use the button).
+  Only captures with this exact profile and frequency
   can be replayed. Rename works in place; Delete moves the file to
   `~/CC1101-Captures/trash/`.
 
-Flipper `.sub` import is intentionally not supported.
+- **Flipper tab**: lists `.sub` files from `~/Flipper-Subs/` (recursively),
+  shows their metadata/raw text and waveform, and replays supported files with
+  **Enter** or the Replay button. Drop or SFTP files into that folder and press
+  **Refresh**; a progress bar shows loading. **Max rows** defaults to 1000 so
+  the tab opens quickly; raise it or use **Filter** to find other files. The
+  first scan builds `flipper-sub-index.json` in the app directory; later
+  refreshes only parse new or modified files, and an unchanged folder skips
+  rebuilding the list. The seeded collection is organized by the upstream
+  category/device folders, with the UberGuidoZ collection under `UberGuidoZ/`.
+
+Use **Ctrl+1/2/3** to switch between Live, Library and Flipper. The **Spectrum**
+button always brings the Live tab forward before sweeping. The log pane at the
+bottom is larger and shows recent activity.
+
+Replayable files are `Protocol: RAW` or `Protocol: CAME` with
+`Preset: FuriHalSubGhzPresetOok650Async`. Frequency is taken from the file and
+may be anywhere in the CC1101 bands (300–348, 387–464 or 779–928 MHz); the
+radio returns to 433.92 MHz after replay. The first positive `RAW_Data` level
+is treated as the first mark; leading low/space time is omitted because radios
+idle low. CAME key files with 12, 18, 24, 25 or 42 bits are synthesized into
+the equivalent OOK pulse train using Flipper's 320/640 µs timing. Other
+protocols and presets are listed and viewable but marked not replayable in the
+**Replay** column, as are frequencies outside those bands.
+All transmissions stay within the firmware's 8192-level / 4-second limits;
+repeats are reduced automatically if needed.
 
 ## Files
 
@@ -49,11 +74,11 @@ unstable USB before. The app warns if one exists.
 
 ## Serial protocol (one JSON object per line)
 
-Host → dongle: `info`, `sweep {start, stop, step, rx_freq}`,
+Host → dongle: `info`, `set_freq {freq}`, `sweep {start, stop, step, rx_freq}`,
 `rx_start {freq, squelch, min_pulses, min_us, gap_us}`, `status`, `stop`,
-`tx_check`, `tx {freq, profile, pulses, repeat, gap_us, power_dbm}`.
+`tx_check`, `tx {freq, profile, pulses, repeat, gap_us, power_dbm, restore_freq}`.
 
-Dongle → host: `ready`, `info`, `sweep {freqs, rssi}`, `rx_started`,
+Dongle → host: `ready`, `info`, `freq {freq}`, `sweep {freqs, rssi}`, `rx_started`,
 `status {rssi, edges, bursts, dropped, overruns}` (every 250 ms in RX),
 `burst {t, rssi, n, pulses}`, `tx_check` / `tx_done`, `stopped`, `error`.
 

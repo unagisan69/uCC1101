@@ -18,9 +18,14 @@ DEV_ID = os.environ.get("CC1101_ID", "53032847492b701c")
 DEVICE = os.environ.get("CC1101_DEVICE") or f"/dev/serial/by-id/usb-MicroPython_Board_in_FS_mode_{DEV_ID}-if00"
 MPREMOTE = os.environ.get("MPREMOTE") or shutil.which("mpremote") or "/home/unagi/cc1101-diagnostics/venv/bin/mpremote"
 CAPTURE_DIR = Path.home() / "CC1101-Captures"
+FLIPPER_DIR = Path.home() / "Flipper-Subs"
+FLIPPER_CACHE = HERE / "flipper-sub-index.json"
+FLIPPER_CACHE_VERSION = 2
 PROFILE = "ook433-async-v1"
 FREQ = 433.92
 POWERS = (-10, 0, 5, 10)
+FLIPPER_MAX_PULSES = 8192
+FLIPPER_MAX_DURATION_US = 4_000_000
 
 BG, PANEL, FG, DIM, ACC, WARN, OK, BAD = "#0b1118", "#0f1a24", "#d9e6f2", "#8093a6", "#53d8ff", "#ffb454", "#5be49b", "#ff6b6b"
 
@@ -28,6 +33,137 @@ BG, PANEL, FG, DIM, ACC, WARN, OK, BAD = "#0b1118", "#0f1a24", "#d9e6f2", "#8093
 def mp(*args, timeout=20):
     return subprocess.run([MPREMOTE, "connect", "id:" + DEV_ID, *args], timeout=timeout,
                           capture_output=True, text=True)
+
+
+def load_flipper_index():
+    try:
+        doc = json.loads(FLIPPER_CACHE.read_text())
+        if doc.get("version") == FLIPPER_CACHE_VERSION and isinstance(doc.get("files"), dict):
+            return doc["files"]
+    except Exception:
+        pass
+    return {}
+
+
+def save_flipper_index(files):
+    tmp = FLIPPER_CACHE.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps({"version": FLIPPER_CACHE_VERSION, "files": files},
+                                  separators=(",", ":")))
+        tmp.replace(FLIPPER_CACHE)
+    except Exception:
+        pass
+
+
+def valid_freq(mhz):
+    return 300 <= mhz <= 348 or 387 <= mhz <= 464 or 779 <= mhz <= 928
+
+
+def sub_fields(text):
+    fields, raw_lines = {}, []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        key, value = (part.strip() for part in line.split(":", 1))
+        if key == "RAW_Data":
+            if value:
+                raw_lines.append(value)
+        else:
+            fields[key] = value
+    return fields, raw_lines
+
+
+def raw_pulses(raw_lines):
+    """Flipper signs: positive = mark, negative = space. Start at the first mark."""
+    for line in raw_lines:
+        try:
+            values = [int(v) for v in line.split()]
+        except ValueError:
+            continue
+        if len(values) < 2:
+            continue  # Flipper sometimes writes a leading RAW_Data line count
+        start = next((i for i, v in enumerate(values) if v > 0), None)
+        if start is None:
+            continue
+        pulses = []
+        clamped = False
+        for value in values[start:]:
+            duration = abs(value)
+            limited = min(100000, max(10, duration))
+            clamped = clamped or limited != duration
+            duration = limited
+            sign = 1 if value > 0 else -1
+            last_sign = 1 if (len(pulses) - 1) % 2 == 0 else -1
+            if pulses and sign == last_sign:
+                pulses[-1] += duration
+            else:
+                pulses.append(duration)
+        if len(pulses) < 2:
+            return None, "RAW data has fewer than two levels", ""
+        if len(pulses) % 2:
+            pulses.append(10000)
+        return pulses, None, "levels clamped to firmware range" if clamped else ""
+    return None, "no usable RAW_Data", ""
+
+
+def came_pulses(fields):
+    """Synthesize Flipper CAME key bits as OOK mark/space durations."""
+    try:
+        bit_count = int(fields.get("Bit", ""))
+    except ValueError:
+        return None, "invalid CAME bit count", ""
+    if bit_count not in (12, 18, 24, 25, 42):
+        return None, f"unsupported CAME bit count ({bit_count})", ""
+    try:
+        key_bytes = [int(part, 16) for part in fields.get("Key", "").split()]
+    except ValueError:
+        return None, "invalid CAME key", ""
+    if not key_bytes or any(byte < 0 or byte > 255 for byte in key_bytes):
+        return None, "invalid CAME key", ""
+    value = 0
+    for byte in key_bytes:
+        value = (value << 8) | byte
+    pulses = [320]
+    for index in range(bit_count - 1, -1, -1):
+        if (value >> index) & 1:
+            pulses.extend((640, 320))
+        else:
+            pulses.extend((320, 640))
+    return pulses, None, "CAME key synthesized from bit pattern"
+
+
+def parse_sub(path):
+    fields, raw_lines = sub_fields(path.read_text(errors="replace"))
+    protocol = fields.get("Protocol", "unknown")
+    try:
+        freq_mhz = float(fields.get("Frequency", 0)) / 1_000_000
+    except ValueError:
+        freq_mhz = 0.0
+    protocol_key = protocol.strip().lower()
+    preset = fields.get("Preset", "")
+    if protocol_key == "raw":
+        pulses, error, note = raw_pulses(raw_lines)
+    elif protocol_key == "came":
+        pulses, error, note = came_pulses(fields)
+    else:
+        pulses, error, note = None, None, ""
+    if error:
+        status = error
+    elif protocol_key not in ("raw", "came"):
+        status = f"no raw pulses ({protocol} protocol)"
+    elif not valid_freq(freq_mhz):
+        status = f"unsupported frequency ({freq_mhz:.3f} MHz)"
+    elif "ook650async" not in preset.replace(" ", "").lower():
+        status = f"preset mismatch ({preset or 'unknown'})"
+    elif len(pulses) > FLIPPER_MAX_PULSES:
+        status = f"too many levels ({len(pulses)})"
+    elif sum(pulses) > FLIPPER_MAX_DURATION_US:
+        status = f"too long ({sum(pulses) / 1000:.0f} ms)"
+    else:
+        status = "ready"
+    return {"fields": fields, "protocol": protocol, "freq_mhz": freq_mhz,
+            "preset": preset, "pulses": pulses, "status": status, "note": note}
 
 
 class App:
@@ -50,6 +186,7 @@ class App:
         self.rec_label = tk.StringVar(value="Record")
         self.squelch = tk.DoubleVar(value=-75.0)
         self.min_pulses = tk.IntVar(value=16)
+        self.tx_freq = tk.DoubleVar(value=FREQ)
         self.power = tk.IntVar(value=0)
         self.repeat = tk.IntVar(value=3)
         self.stats = tk.StringVar(value="")
@@ -108,6 +245,9 @@ class App:
         ttk.Spinbox(opts, from_=-110, to=-20, increment=5, textvariable=self.squelch, width=6).pack(side="left", padx=(4, 12))
         ttk.Label(opts, text="Min pulses").pack(side="left")
         ttk.Spinbox(opts, from_=4, to=500, increment=4, textvariable=self.min_pulses, width=5).pack(side="left", padx=(4, 12))
+        ttk.Label(opts, text="TX freq MHz").pack(side="left")
+        ttk.Spinbox(opts, from_=300, to=928, increment=0.01, textvariable=self.tx_freq,
+                    width=8, format="%.2f").pack(side="left", padx=(4, 12))
         ttk.Label(opts, text="TX power dBm").pack(side="left")
         ttk.Combobox(opts, values=POWERS, textvariable=self.power, width=4, state="readonly").pack(side="left", padx=(4, 12))
         ttk.Label(opts, text="Repeats").pack(side="left")
@@ -117,12 +257,15 @@ class App:
         st.configure("TNotebook", background=BG, borderwidth=0)
         st.configure("TNotebook.Tab", background="#162431", foreground=DIM, padding=(14, 4))
         st.map("TNotebook.Tab", background=[("selected", "#214258")], foreground=[("selected", FG)])
-        self.tabs = ttk.Notebook(r); self.tabs.pack(fill="both", expand=True, padx=14, pady=(4, 0))
+        self.tabs = ttk.Notebook(r)
         body = ttk.Frame(self.tabs, padding=(0, 6)); self.tabs.add(body, text="Live")
         lib = ttk.Frame(self.tabs, padding=(0, 6)); self.tabs.add(lib, text="Library")
+        flip = ttk.Frame(self.tabs, padding=(0, 6)); self.tabs.add(flip, text="Flipper")
         self.build_library(lib)
-        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.lib_refresh()
-                       if self.tabs.index("current") == 1 else None)
+        self.build_flipper(flip)
+        self.tabs.bind("<<NotebookTabChanged>>", self.on_tab_change)
+        for shortcut, index in (("<Control-Key-1>", 0), ("<Control-Key-2>", 1), ("<Control-Key-3>", 2)):
+            self.root.bind(shortcut, lambda _e, i=index: self.tabs.select(i))
         left = ttk.Frame(body); left.pack(side="left", fill="both", expand=True)
         self.chart = tk.Canvas(left, bg=PANEL, height=230, highlightthickness=0)
         self.chart.pack(fill="both", expand=True, pady=(0, 6))
@@ -135,8 +278,15 @@ class App:
         self.list.pack(fill="both", expand=True)
         self.list.bind("<<ListboxSelect>>", self.on_select)
 
-        self.log = tk.Text(r, height=5, bg=PANEL, fg="#9fb4c5", relief="flat", insertbackground=FG)
-        self.log.pack(fill="x", padx=14, pady=(6, 10))
+        log_bar = ttk.Frame(r)
+        log_bar.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
+        self.log = tk.Text(log_bar, height=8, bg=PANEL, fg="#9fb4c5", relief="flat",
+                           insertbackground=FG)
+        log_scroll = ttk.Scrollbar(log_bar, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=log_scroll.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+        self.tabs.pack(side="top", fill="both", expand=True, padx=14, pady=(4, 0))
         self.chart.bind("<Configure>", lambda e: self.draw_chart())
         self.wave.bind("<Configure>", lambda e: self.draw_wave())
         self.update_buttons()
@@ -154,7 +304,18 @@ class App:
             self.lib_btn["replay"].state(["!disabled"] if c and ok and self.lib_sel is not None else ["disabled"])
             for k in ("rename", "delete"):
                 self.lib_btn[k].state(["!disabled"] if self.lib_path else ["disabled"])
+        if hasattr(self, "flip_btn"):
+            ok = bool(self.flip_info and self.flip_info.get("pulses")
+                      and self.flip_info.get("status") == "ready")
+            self.flip_btn["replay"].state(["!disabled"] if c and ok else ["disabled"])
         self.rec_label.set("■ Stop rec" if self.recording else "● Record")
+
+    def on_tab_change(self, _e=None):
+        tab = self.tabs.index("current")
+        if tab == 1:
+            self.lib_refresh()
+        elif tab == 2:
+            self.flip_refresh()
 
     def say(self, text):
         self.log.insert("end", time.strftime("%H:%M:%S ") + text + "\n")
@@ -244,11 +405,17 @@ class App:
         try:
             for _ in range(200):
                 m = self.rxq.get_nowait()
-                redraw |= self.handle(m)
+                try:
+                    redraw |= self.handle(m)
+                except Exception as e:
+                    self.say(f"event error: {e}")
         except queue.Empty:
             pass
         if redraw:
-            self.draw_chart()
+            try:
+                self.draw_chart()
+            except Exception as e:
+                self.say(f"draw error: {e}")
         self.root.after(60, self.poll)
 
     def handle(self, m):
@@ -278,8 +445,11 @@ class App:
             pass
         elif ev == "sweep":
             self.sweep = (m["freqs"], m["rssi"])
-            peak = max(range(len(m["rssi"])), key=lambda i: m["rssi"][i])
-            self.say(f"sweep done: peak {m['rssi'][peak]:.1f} dBm at {m['freqs'][peak]:.3f} MHz")
+            if m["rssi"]:
+                peak = max(range(len(m["rssi"])), key=lambda i: m["rssi"][i])
+                self.say(f"sweep done: peak {m['rssi'][peak]:.1f} dBm at {m['freqs'][peak]:.3f} MHz")
+            else:
+                self.say("sweep done: no samples")
             return True
         elif ev == "rx_started":
             self.rx_on = True; self.rssi_hist = []
@@ -342,6 +512,7 @@ class App:
         self.update_buttons(); self.draw_wave()
 
     def spectrum(self):
+        self.tabs.select(0)
         self.write({"cmd": "sweep", "start": FREQ - 1.0, "stop": FREQ + 1.0, "step": 0.05, "rx_freq": FREQ})
         self.say("sweeping 432.92-434.92 MHz…")
 
@@ -405,18 +576,27 @@ class App:
             messagebox.showinfo("Replay", "Select a burst first."); return
         self.transmit(items[self.selected]["pulses"], f"burst {self.selected + 1}")
 
-    def transmit(self, pulses, label):
+    def transmit(self, pulses, label, freq=None):
         if not self.ser or not self.device:
             messagebox.showinfo("Replay", "Connect to the dongle first."); return
-        rep = max(1, min(20, int(self.repeat.get()))); pw = int(self.power.get())
-        dur = sum(pulses) * rep / 1000
-        if not messagebox.askyesno("Transmit", f"Transmit {label} ({len(pulses)} pulses) "
-                                   f"on {FREQ} MHz OOK at {pw} dBm, {rep}x (~{dur:.0f} ms)?\n\n"
-                                   "Only transmit to devices you own or are authorized to control."):
+        freq = float(self.tx_freq.get()) if freq is None else float(freq)
+        if not valid_freq(freq):
+            messagebox.showerror("Replay", f"{freq:.3f} MHz is outside the CC1101 bands."); return
+        max_rep = min(20, FLIPPER_MAX_PULSES // max(1, len(pulses)),
+                      FLIPPER_MAX_DURATION_US // max(1, sum(pulses)))
+        if max_rep < 1:
+            messagebox.showerror("Replay", "This pulse train exceeds the firmware TX limits.")
             return
-        self.write({"cmd": "tx", "freq": FREQ, "profile": PROFILE, "pulses": pulses,
-                    "repeat": rep, "gap_us": 10000, "power_dbm": pw})
-        self.say(f"transmitting {label}…")
+        wanted = max(1, min(20, int(self.repeat.get())))
+        rep = min(wanted, max_rep)
+        if rep < wanted:
+            self.say(f"repeats limited to {rep} by firmware TX limits")
+        pw = int(self.power.get())
+        self.write({"cmd": "tx", "freq": freq, "profile": PROFILE, "pulses": pulses,
+                    "repeat": rep, "gap_us": 10000, "power_dbm": pw,
+                    "restore_freq": FREQ})
+        self.tx_freq.set(FREQ)
+        self.say(f"transmitting {label} on {freq:.3f} MHz…")
 
     # ----------------------------------------------------------- library
     def build_library(self, f):
@@ -443,10 +623,12 @@ class App:
             self.lib_files.heading(col, text=txt); self.lib_files.column(col, width=w, anchor="w")
         self.lib_files.pack(side="left", fill="both", expand=True)
         self.lib_files.bind("<<TreeviewSelect>>", self.lib_pick_file)
+        self.lib_files.bind("<Return>", lambda _e: self.lib_replay())
         self.lib_bursts = tk.Listbox(top, bg=PANEL, fg=FG, selectbackground="#214258", relief="flat",
                                      highlightthickness=0, width=46, font=("TkFixedFont", 9))
         self.lib_bursts.pack(side="left", fill="y", padx=(8, 0))
         self.lib_bursts.bind("<<ListboxSelect>>", self.lib_pick_burst)
+        self.lib_bursts.bind("<Return>", lambda _e: self.lib_replay())
         self.lib_wave = tk.Canvas(f, bg=PANEL, height=170, highlightthickness=0)
         self.lib_wave.pack(fill="x", pady=(6, 0))
         self.lib_wave.bind("<Configure>", lambda e: self.lib_draw())
@@ -545,6 +727,220 @@ class App:
         self.lib_path.rename(trash / self.lib_path.name)
         self.say(f"moved {self.lib_path.name} to trash")
         self.lib_path = None; self.lib_refresh()
+
+    # ----------------------------------------------------------- flipper
+    def build_flipper(self, f):
+        self.flip_path = None; self.flip_info = None
+        self.flip_paths = []; self.flip_cache = {}; self.flip_loaded = False
+        self.flip_rels = {}
+        self.flip_index = load_flipper_index()
+        self.flip_parsed = 0; self.flip_last_scanned = 0
+        self.flip_folder_sig = None
+        self.flip_shown_filter = None
+        self.flip_job = None; self.flip_loading = False
+        self.flip_pending = []; self.flip_total = 0; self.flip_done = 0; self.flip_keep = None
+        self.flip_limit = tk.IntVar(value=1000); self.flip_shown_limit = 0; self.flip_matched = 0
+        bar = ttk.Frame(f); bar.pack(fill="x", pady=(0, 6))
+        self.flip_btn = {}
+        for key, text, cmd, style in [("refresh", "Refresh", lambda: self.flip_refresh(force=True), "TButton"),
+                                      ("replay", "Replay pulse", self.flip_replay, "Danger.TButton")]:
+            b = ttk.Button(bar, text=text, command=cmd, style=style); b.pack(side="left", padx=2)
+            self.flip_btn[key] = b
+        self.flip_var = tk.StringVar(value=f"Flipper .sub files in {FLIPPER_DIR}")
+        ttk.Label(bar, textvariable=self.flip_var, style="Sub.TLabel").pack(side="left", padx=10)
+        ttk.Label(bar, text="Filter").pack(side="left", padx=(12, 2))
+        self.flip_filter = tk.StringVar()
+        entry = ttk.Entry(bar, textvariable=self.flip_filter, width=26)
+        entry.pack(side="left"); entry.bind("<Return>", lambda _e: self.flip_refresh(force=True))
+        self.flip_progress = ttk.Progressbar(bar, mode="determinate", length=140, maximum=100)
+        ttk.Label(bar, text="Max rows").pack(side="left", padx=(12, 2))
+        max_rows = ttk.Spinbox(bar, from_=200, to=50000, increment=200,
+                               textvariable=self.flip_limit, width=7)
+        max_rows.pack(side="left")
+        max_rows.bind("<Return>", lambda _e: self.flip_refresh(force=True))
+
+        top = ttk.Frame(f); top.pack(fill="both", expand=True)
+        self.flip_files = ttk.Treeview(top, columns=("protocol", "freq", "levels", "status"),
+                                       show="tree headings", selectmode="browse", height=9)
+        self.flip_files.heading("#0", text="Flipper .sub file")
+        self.flip_files.column("#0", width=430, stretch=True)
+        for col, txt, w in (("protocol", "Protocol", 110), ("freq", "MHz", 80),
+                            ("levels", "Levels", 70), ("status", "Replay", 220)):
+            self.flip_files.heading(col, text=txt); self.flip_files.column(col, width=w, anchor="w")
+        scroll = ttk.Scrollbar(top, orient="vertical", command=self.flip_files.yview)
+        self.flip_files.configure(yscrollcommand=scroll.set)
+        self.flip_files.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="left", fill="y")
+        self.flip_files.bind("<<TreeviewSelect>>", self.flip_pick_file)
+        self.flip_files.bind("<Return>", lambda _e: self.flip_replay())
+
+        detail = ttk.Frame(f); detail.pack(fill="both", expand=True, pady=(6, 0))
+        left = ttk.Frame(detail); left.pack(side="left", fill="both", expand=True)
+        self.flip_text = tk.Text(left, bg=PANEL, fg="#9fb4c5", relief="flat", wrap="none",
+                                 insertbackground=FG, height=8, font=("TkFixedFont", 9))
+        self.flip_text.pack(fill="both", expand=True)
+        right = ttk.Frame(detail, width=440); right.pack(side="left", fill="y", padx=(8, 0))
+        self.flip_wave = tk.Canvas(right, bg=PANEL, height=180, highlightthickness=0)
+        self.flip_wave.pack(fill="both", expand=True)
+        self.flip_wave.bind("<Configure>", lambda _e: self.flip_draw())
+
+    def flip_scan_paths(self):
+        found, dirs = [], []
+        for folder, _subdirs, files in os.walk(FLIPPER_DIR):
+            try:
+                stat = os.stat(folder)
+            except OSError:
+                continue
+            rel_folder = Path(folder).relative_to(FLIPPER_DIR).as_posix()
+            dirs.append((rel_folder, stat.st_mtime_ns))
+            for name in files:
+                if name.lower().endswith(".sub"):
+                    rel = name if rel_folder == "." else rel_folder + "/" + name
+                    found.append((rel, Path(folder) / name))
+        found.sort(key=lambda item: item[0].lower())
+        self.flip_paths = [p for _rel, p in found]
+        self.flip_rels = {p: rel for rel, p in found}
+        return dirs
+
+    def flip_rel(self, path):
+        return self.flip_rels.get(path, path.name)
+
+    def flip_load(self, path, full=False):
+        stat = path.stat()
+        rel = self.flip_rel(path)
+        row = self.flip_index.get(rel)
+        cached = bool(row and row.get("mtime_ns") == stat.st_mtime_ns
+                      and row.get("size") == stat.st_size)
+        if cached and not full:
+            return row
+        info = parse_sub(path)
+        row = {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
+               "protocol": info["protocol"], "freq_mhz": info["freq_mhz"],
+               "preset": info["preset"], "status": info["status"],
+               "note": info.get("note", ""),
+               "levels": len(info["pulses"]) if info["pulses"] else 0}
+        if not cached:
+            self.flip_index[rel] = row
+            self.flip_parsed += 1
+        if full:
+            return dict(row, pulses=info["pulses"])
+        return row
+
+    def flip_refresh(self, force=False):
+        needle = self.flip_filter.get().strip().lower()
+        limit = max(200, int(self.flip_limit.get()))
+        if (not force and self.flip_loading and self.flip_shown_filter == needle
+                and self.flip_shown_limit == limit):
+            return
+        if self.flip_job:
+            self.root.after_cancel(self.flip_job); self.flip_job = None
+        if not FLIPPER_DIR.is_dir():
+            self.flip_var.set(f"Folder missing: {FLIPPER_DIR}")
+            return
+        dirs = self.flip_scan_paths()
+        self.flip_loaded = True
+        matched = [p for p in self.flip_paths
+                   if not needle or needle in self.flip_rel(p).lower()]
+        shown = matched[:limit]
+        rows = []
+        for p in shown:
+            try:
+                stat = p.stat()
+                rows.append((self.flip_rel(p), stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                pass
+        signature = (len(self.flip_paths), tuple(sorted(dirs)), tuple(rows))
+        if (self.flip_files.get_children() and not self.flip_loading
+                and self.flip_shown_filter == needle and self.flip_shown_limit == limit
+                and self.flip_folder_sig == signature):
+            self.flip_var.set(f"{len(self.flip_files.get_children())} shown · no changes")
+            self.update_buttons()
+            return
+        self.flip_folder_sig = signature
+        self.flip_files.delete(*self.flip_files.get_children())
+        self.flip_shown_filter = needle
+        self.flip_shown_limit = limit
+        self.flip_matched = len(matched)
+        self.flip_parsed = 0
+        self.flip_keep = self.flip_path
+        self.flip_pending = list(shown); self.flip_total = len(shown); self.flip_done = 0
+        self.flip_loading = True
+        self.flip_progress.configure(maximum=max(1, self.flip_total), value=0)
+        self.flip_progress.pack(side="left", padx=(6, 0))
+        self.flip_var.set(f"Loading 0/{self.flip_total} of {self.flip_matched} matched .sub files…")
+        self.flip_step()
+
+    def flip_step(self):
+        self.flip_job = None
+        batch, self.flip_pending = self.flip_pending[:300], self.flip_pending[300:]
+        for p in batch:
+            try:
+                info = self.flip_load(p)
+                values = (info["protocol"], f"{info['freq_mhz']:.3f}",
+                          info["levels"], info["status"])
+            except Exception as e:
+                values = ("", "", "", f"unreadable: {e}"[:60])
+            self.flip_files.insert("", "end", iid=str(p),
+                                   text=self.flip_rel(p), values=values)
+        self.flip_done += len(batch)
+        self.flip_progress.configure(value=self.flip_done)
+        self.flip_var.set(f"Loading {self.flip_done}/{self.flip_total} · "
+                          f"{self.flip_parsed} new scanned")
+        if self.flip_pending:
+            self.flip_job = self.root.after(5, self.flip_step)
+            return
+        self.flip_progress.pack_forget()
+        self.flip_loading = False
+        self.flip_last_scanned = self.flip_parsed
+        current = set(self.flip_rels.values())
+        self.flip_index = {k: v for k, v in self.flip_index.items() if k in current}
+        save_flipper_index(self.flip_index)
+        self.flip_var.set(f"{self.flip_done}/{self.flip_matched} shown · "
+                          f"{self.flip_last_scanned} new scanned")
+        if self.flip_keep and self.flip_files.exists(str(self.flip_keep)):
+            self.flip_files.selection_set(str(self.flip_keep))
+        else:
+            self.flip_path = None; self.flip_info = None
+            self.flip_text.delete("1.0", "end"); self.flip_draw()
+        self.update_buttons()
+
+    def flip_pick_file(self, _e=None):
+        sel = self.flip_files.selection()
+        if not sel:
+            return
+        path = Path(sel[0])
+        try:
+            info = self.flip_load(path, full=True)
+            lines = path.read_text(errors="replace").splitlines()
+        except Exception as e:
+            self.flip_path, self.flip_info = path, None
+            self.flip_text.delete("1.0", "end"); self.flip_text.insert("1.0", f"cannot read {path}: {e}")
+            self.say(f"cannot read {path.name}: {e}"); self.flip_draw(); self.update_buttons(); return
+        self.flip_path, self.flip_info = path, info
+        body = "\n".join(lines[:200])
+        if len(lines) > 200:
+            body += f"\n\n… {len(lines) - 200} more lines"
+        self.flip_text.delete("1.0", "end")
+        header = f"{self.flip_rel(path)}\nStatus: {info['status']}"
+        if info.get("note"):
+            header += f"\nNote: {info['note']}"
+        self.flip_text.insert("1.0", header + "\n\n" + body)
+        self.flip_draw(); self.update_buttons()
+
+    def flip_draw(self):
+        pulses = self.flip_info.get("pulses") if self.flip_info else None
+        label = (f"{self.flip_path.name} · {self.flip_info.get('protocol', '')}"
+                 if self.flip_path and self.flip_info else "")
+        status = (self.flip_info.get("status", "Pick a .sub file")
+                  if self.flip_info else "Pick a .sub file")
+        self.draw_pulses(self.flip_wave, pulses, label, status)
+
+    def flip_replay(self):
+        if not (self.flip_info and self.flip_info.get("pulses")
+                and self.flip_info.get("status") == "ready"):
+            return
+        self.transmit(self.flip_info["pulses"], f"{self.flip_path.name} ({self.flip_info['protocol']})",
+                      freq=self.flip_info["freq_mhz"])
 
     def tx_result(self, m):
         ok = m.get("entered_tx") and m.get("gdo0_hiz") is not False
