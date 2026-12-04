@@ -20,7 +20,7 @@ MPREMOTE = os.environ.get("MPREMOTE") or shutil.which("mpremote") or "/home/unag
 CAPTURE_DIR = Path.home() / "CC1101-Captures"
 FLIPPER_DIR = Path.home() / "Flipper-Subs"
 FLIPPER_CACHE = HERE / "flipper-sub-index.json"
-FLIPPER_CACHE_VERSION = 2
+FLIPPER_CACHE_VERSION = 3
 PROFILE = "ook433-async-v1"
 FREQ = 433.92
 POWERS = (-10, 0, 5, 10)
@@ -107,30 +107,109 @@ def raw_pulses(raw_lines):
     return None, "no usable RAW_Data", ""
 
 
-def came_pulses(fields):
-    """Synthesize Flipper CAME key bits as OOK mark/space durations."""
+def int_field(fields, name, default=None):
     try:
-        bit_count = int(fields.get("Bit", ""))
-    except ValueError:
-        return None, "invalid CAME bit count", ""
-    if bit_count not in (12, 18, 24, 25, 42):
-        return None, f"unsupported CAME bit count ({bit_count})", ""
+        return int(fields.get(name, "").strip())
+    except (AttributeError, ValueError):
+        return default
+
+
+def key_value(fields):
+    text = fields.get("Key") or fields.get("Data_RAW") or fields.get("Data") or ""
     try:
-        key_bytes = [int(part, 16) for part in fields.get("Key", "").split()]
+        return int("".join(text.split()), 16)
     except ValueError:
-        return None, "invalid CAME key", ""
-    if not key_bytes or any(byte < 0 or byte > 255 for byte in key_bytes):
-        return None, "invalid CAME key", ""
-    value = 0
-    for byte in key_bytes:
-        value = (value << 8) | byte
-    pulses = [320]
-    for index in range(bit_count - 1, -1, -1):
-        if (value >> index) & 1:
-            pulses.extend((640, 320))
-        else:
-            pulses.extend((320, 640))
-    return pulses, None, "CAME key synthesized from bit pattern"
+        return None
+
+
+def clamp_pulses(pulses):
+    result = [min(100000, max(10, int(duration))) for duration in pulses]
+    if result and len(result) % 2:
+        result.append(10000)
+    return result
+
+
+def preset_kind(preset):
+    normalized = preset.replace(" ", "").replace("-", "").lower()
+    if "2fsk" in normalized or "fskdev" in normalized:
+        return "fsk"
+    if "custom" in normalized:
+        return "custom"
+    if "ook" in normalized:
+        return "ook"
+    return "unknown"
+
+
+def key_protocol_pulses(fields, protocol):
+    """Synthesize OOK mark/space durations from Flipper key-based protocols."""
+    name = protocol.strip().lower().replace("_", "").replace(" ", "")
+    supported = {"princeton", "gatetx", "holtek", "holtekht12x", "intertechnov3",
+                 "keeloq", "megacode", "came", "niceflo", "smc5326"}
+    if name not in supported:
+        return None, f"no raw pulses ({protocol} protocol)", ""
+    bit_count = int_field(fields, "Bit")
+    if bit_count is None or not 1 <= bit_count <= 64:
+        return None, f"invalid {protocol} bit count", ""
+    value = key_value(fields)
+    if value is None:
+        return None, "invalid key data", ""
+    bits = [(value >> index) & 1 for index in range(bit_count - 1, -1, -1)]
+    note = f"{protocol} key synthesized from bit pattern"
+
+    if name == "princeton":
+        te = int_field(fields, "TE", 390)
+        guard = int_field(fields, "Guard_time", 30)
+        pulses = []
+        for bit in bits:
+            pulses.extend((te * 3, te) if bit else (te, te * 3))
+        pulses.extend((te, te * guard))
+    elif name == "gatetx":
+        pulses = [700]
+        for bit in bits:
+            pulses.extend((700, 350) if bit else (350, 700))
+    elif name in ("holtek", "holtekht12x"):
+        te = int_field(fields, "TE", 430 if name == "holtek" else 320)
+        pulses = [te]
+        for bit in bits:
+            pulses.extend((te * 2, te) if bit else (te, te * 2))
+    elif name == "intertechnov3":
+        te, long_te = 275, 1375
+        pulses = [te, te * 38, te, te * 10]
+        for bit in bits:
+            pulses.extend((te, long_te, te, te) if bit else (te, te, te, long_te))
+    elif name == "keeloq":
+        te = 400
+        pulses = []
+        for _index in range(11):
+            pulses.extend((te, te))
+        pulses.extend((te, te * 10))
+        for bit in bits:
+            pulses.extend((te, te * 2) if bit else (te * 2, te))
+        pulses.extend((te, te * 2, te, te * 40))
+        note = "captured KeeLoq frame; rolling code may be stale"
+    elif name == "megacode":
+        te = 1000
+        pulses = [te]
+        for index in range(bit_count - 1, 0, -1):
+            bit = (value >> index) & 1
+            previous = (value >> (index - 1)) & 1
+            if bit:
+                space = te * 5 if previous else te * 2
+            else:
+                space = te * 8 if previous else te * 5
+            pulses.extend((space, te))
+    elif name in ("came", "niceflo"):
+        te = 320 if name == "came" else 700
+        pulses = [te]
+        for bit in bits:
+            pulses.extend((te * 2, te) if bit else (te, te * 2))
+    else:
+        te = int_field(fields, "TE", 300)
+        pulses = []
+        for bit in bits:
+            pulses.extend((te * 3, te) if bit else (te, te * 3))
+        pulses.extend((te, te * 25))
+    return clamp_pulses(pulses), None, note
 
 
 def parse_sub(path):
@@ -142,26 +221,31 @@ def parse_sub(path):
         freq_mhz = 0.0
     protocol_key = protocol.strip().lower()
     preset = fields.get("Preset", "")
+    kind = preset_kind(preset)
+    preset_norm = preset.replace(" ", "").replace("_", "").lower()
     if protocol_key == "raw":
         pulses, error, note = raw_pulses(raw_lines)
-    elif protocol_key == "came":
-        pulses, error, note = came_pulses(fields)
     else:
-        pulses, error, note = None, None, ""
+        pulses, error, note = key_protocol_pulses(fields, protocol)
     if error:
         status = error
-    elif protocol_key not in ("raw", "came"):
+    elif pulses is None:
         status = f"no raw pulses ({protocol} protocol)"
     elif not valid_freq(freq_mhz):
         status = f"unsupported frequency ({freq_mhz:.3f} MHz)"
-    elif "ook650async" not in preset.replace(" ", "").lower():
+    elif kind in ("fsk", "custom"):
+        status = f"{kind.upper()} preset needs unsupported modulation"
+    elif kind == "unknown":
         status = f"preset mismatch ({preset or 'unknown'})"
-    elif len(pulses) > FLIPPER_MAX_PULSES:
-        status = f"too many levels ({len(pulses)})"
-    elif sum(pulses) > FLIPPER_MAX_DURATION_US:
-        status = f"too long ({sum(pulses) / 1000:.0f} ms)"
     else:
-        status = "ready"
+        if "ook270" in preset_norm:
+            note = (note + "; " if note else "") + "OOK270 capture replayed with OOK650 profile"
+        if len(pulses) > FLIPPER_MAX_PULSES:
+            status = f"too many levels ({len(pulses)})"
+        elif sum(pulses) > FLIPPER_MAX_DURATION_US:
+            status = f"too long ({sum(pulses) / 1000:.0f} ms)"
+        else:
+            status = "ready"
     return {"fields": fields, "protocol": protocol, "freq_mhz": freq_mhz,
             "preset": preset, "pulses": pulses, "status": status, "note": note}
 
@@ -294,20 +378,24 @@ class App:
 
     def update_buttons(self):
         c = self.ser is not None and bool(self.device)
+        tx_busy = bool(self.flip_replay_queue or self.flip_replay_waiting)
         for k in ("spectrum", "rx", "stop", "txcheck"):
             self.btn[k].state(["!disabled"] if c else ["disabled"])
         self.btn["record"].state(["!disabled"] if c and self.rx_on else ["disabled"])
         self.btn["save"].state(["!disabled"] if self.capture else ["disabled"])
-        self.btn["replay"].state(["!disabled"] if c and self.selected is not None else ["disabled"])
+        self.btn["replay"].state(["!disabled"] if c and self.selected is not None and not tx_busy else ["disabled"])
         if hasattr(self, "lib_btn"):
             ok = self.lib_doc is not None and self.lib_doc.get("_compatible")
-            self.lib_btn["replay"].state(["!disabled"] if c and ok and self.lib_sel is not None else ["disabled"])
+            self.lib_btn["replay"].state(["!disabled"] if c and ok and self.lib_sel is not None and not tx_busy else ["disabled"])
             for k in ("rename", "delete"):
                 self.lib_btn[k].state(["!disabled"] if self.lib_path else ["disabled"])
         if hasattr(self, "flip_btn"):
             ok = bool(self.flip_info and self.flip_info.get("pulses")
                       and self.flip_info.get("status") == "ready")
-            self.flip_btn["replay"].state(["!disabled"] if c and ok else ["disabled"])
+            selected = self.flip_selected_path()
+            folder_ok = selected is not None and bool(self.flip_folder_paths(selected, replayable_only=True))
+            self.flip_btn["replay"].state(["!disabled"] if c and ok and not tx_busy else ["disabled"])
+            self.flip_btn["replay_folder"].state(["!disabled"] if c and folder_ok and not tx_busy else ["disabled"])
         self.rec_label.set("■ Stop rec" if self.recording else "● Record")
 
     def on_tab_change(self, _e=None):
@@ -326,11 +414,12 @@ class App:
     # ------------------------------------------------------- connection
     def write(self, obj):
         if not self.ser:
-            self.say("not connected"); return
+            self.say("not connected"); return False
         try:
             self.ser.write((json.dumps(obj) + "\n").encode())
+            return True
         except Exception as e:
-            self.say(f"write failed: {e}"); self.disconnect()
+            self.say(f"write failed: {e}"); self.disconnect(); return False
 
     def disconnect(self):
         self.running = False
@@ -338,6 +427,9 @@ class App:
             try: self.ser.close()
             except Exception: pass
         self.ser = None; self.device = {}; self.rx_on = False; self.recording = False
+        if self.flip_replay_queue or self.flip_replay_waiting:
+            self.say("folder replay cancelled")
+        self.flip_replay_queue = []; self.flip_replay_waiting = False
         self.status.set("Disconnected"); self.update_buttons()
 
     def connect(self):
@@ -467,10 +559,17 @@ class App:
             return True
         elif ev == "burst":
             self.add_burst(m)
-        elif ev in ("tx_done", "tx_check"):
+        elif ev == "tx_done":
+            self.tx_result(m)
+            if self.flip_replay_waiting:
+                self.flip_replay_next()
+        elif ev == "tx_check":
             self.tx_result(m)
         elif ev in ("error", "fatal"):
             self.say(f"{ev}: {m.get('message')}")
+            if self.flip_replay_waiting:
+                self.say("folder replay item failed; continuing")
+                self.flip_replay_next()
             if ev == "fatal":
                 messagebox.showerror("Dongle", m.get("message", "fatal error"))
         return False
@@ -576,27 +675,35 @@ class App:
             messagebox.showinfo("Replay", "Select a burst first."); return
         self.transmit(items[self.selected]["pulses"], f"burst {self.selected + 1}")
 
-    def transmit(self, pulses, label, freq=None):
+    def transmit(self, pulses, label, freq=None, quiet=False):
         if not self.ser or not self.device:
-            messagebox.showinfo("Replay", "Connect to the dongle first."); return
+            if not quiet:
+                messagebox.showinfo("Replay", "Connect to the dongle first.")
+            return False
         freq = float(self.tx_freq.get()) if freq is None else float(freq)
         if not valid_freq(freq):
-            messagebox.showerror("Replay", f"{freq:.3f} MHz is outside the CC1101 bands."); return
+            if not quiet:
+                messagebox.showerror("Replay", f"{freq:.3f} MHz is outside the CC1101 bands.")
+            return False
         max_rep = min(20, FLIPPER_MAX_PULSES // max(1, len(pulses)),
                       FLIPPER_MAX_DURATION_US // max(1, sum(pulses)))
         if max_rep < 1:
-            messagebox.showerror("Replay", "This pulse train exceeds the firmware TX limits.")
-            return
+            if not quiet:
+                messagebox.showerror("Replay", "This pulse train exceeds the firmware TX limits.")
+            return False
         wanted = max(1, min(20, int(self.repeat.get())))
         rep = min(wanted, max_rep)
         if rep < wanted:
             self.say(f"repeats limited to {rep} by firmware TX limits")
         pw = int(self.power.get())
-        self.write({"cmd": "tx", "freq": freq, "profile": PROFILE, "pulses": pulses,
-                    "repeat": rep, "gap_us": 10000, "power_dbm": pw,
-                    "restore_freq": FREQ})
+        sent = self.write({"cmd": "tx", "freq": freq, "profile": PROFILE, "pulses": pulses,
+                           "repeat": rep, "gap_us": 10000, "power_dbm": pw,
+                           "restore_freq": FREQ})
+        if not sent:
+            return False
         self.tx_freq.set(FREQ)
         self.say(f"transmitting {label} on {freq:.3f} MHz…")
+        return True
 
     # ----------------------------------------------------------- library
     def build_library(self, f):
@@ -739,11 +846,14 @@ class App:
         self.flip_shown_filter = None
         self.flip_job = None; self.flip_loading = False
         self.flip_pending = []; self.flip_total = 0; self.flip_done = 0; self.flip_keep = None
+        self.flip_replay_queue = []; self.flip_replay_total = 0
+        self.flip_replay_done = 0; self.flip_replay_waiting = False
         self.flip_limit = tk.IntVar(value=1000); self.flip_shown_limit = 0; self.flip_matched = 0
         bar = ttk.Frame(f); bar.pack(fill="x", pady=(0, 6))
         self.flip_btn = {}
         for key, text, cmd, style in [("refresh", "Refresh", lambda: self.flip_refresh(force=True), "TButton"),
-                                      ("replay", "Replay pulse", self.flip_replay, "Danger.TButton")]:
+                                      ("replay", "Replay Selected", self.flip_replay, "Danger.TButton"),
+                                      ("replay_folder", "Replay Folder", self.flip_replay_folder, "Danger.TButton")]:
             b = ttk.Button(bar, text=text, command=cmd, style=style); b.pack(side="left", padx=2)
             self.flip_btn[key] = b
         self.flip_var = tk.StringVar(value=f"Flipper .sub files in {FLIPPER_DIR}")
@@ -941,6 +1051,75 @@ class App:
             return
         self.transmit(self.flip_info["pulses"], f"{self.flip_path.name} ({self.flip_info['protocol']})",
                       freq=self.flip_info["freq_mhz"])
+
+    def flip_selected_path(self):
+        selection = self.flip_files.selection()
+        return Path(selection[0]) if selection else None
+
+    def flip_folder_paths(self, path, replayable_only=False):
+        folder = path.parent
+        candidates = sorted((candidate for candidate in self.flip_paths if candidate.parent == folder),
+                            key=lambda candidate: self.flip_rel(candidate).lower())
+        if not replayable_only:
+            return candidates
+        ready = []
+        for candidate in candidates:
+            row = self.flip_index.get(self.flip_rel(candidate))
+            if row and row.get("status") == "ready" and row.get("levels"):
+                ready.append(candidate)
+        return ready
+
+    def flip_replay_folder(self):
+        if self.flip_replay_queue or self.flip_replay_waiting:
+            return
+        if not self.ser or not self.device:
+            messagebox.showinfo("Replay Folder", "Connect to the dongle first."); return
+        selected = self.flip_selected_path()
+        if selected is None:
+            return
+        paths = self.flip_folder_paths(selected)
+        if not paths:
+            return
+        self.flip_replay_queue = list(paths)
+        self.flip_replay_total = len(paths)
+        self.flip_replay_done = 0
+        self.say(f"replay folder {selected.parent}: {self.flip_replay_total} .sub files")
+        self.update_buttons()
+        self.flip_replay_next()
+
+    def flip_replay_next(self):
+        self.flip_replay_waiting = False
+        while self.flip_replay_queue:
+            path = self.flip_replay_queue.pop(0)
+            self.flip_replay_done += 1
+            rel = self.flip_rel(path)
+            try:
+                info = self.flip_load(path, full=True)
+            except Exception as exc:
+                self.say(f"skip {rel}: {exc}")
+                continue
+            if info.get("status") != "ready" or not info.get("pulses"):
+                self.say(f"skip {rel}: {info.get('status', 'not replayable')}")
+                continue
+            if not valid_freq(info.get("freq_mhz", 0)):
+                self.say(f"skip {rel}: unsupported frequency")
+                continue
+            self.flip_path = path; self.flip_info = info; self.flip_draw()
+            self.flip_var.set(f"Replay folder {self.flip_replay_done}/{self.flip_replay_total}: {rel}")
+            self.say(f"replay {self.flip_replay_done}/{self.flip_replay_total}: {rel} "
+                     f"({info['protocol']} on {info['freq_mhz']:.3f} MHz)")
+            self.flip_replay_waiting = True
+            sent = self.transmit(info["pulses"], f"{path.name} ({info['protocol']})",
+                                 freq=info["freq_mhz"], quiet=True)
+            if not sent:
+                self.flip_replay_waiting = False
+                self.say(f"skip {rel}: transmit rejected")
+                continue
+            return
+        self.flip_var.set(f"Replay folder complete: {self.flip_replay_done}/{self.flip_replay_total}")
+        self.say(f"replay folder complete: {self.flip_replay_done}/{self.flip_replay_total}; "
+                 f"radio back at {FREQ:.3f} MHz")
+        self.update_buttons()
 
     def tx_result(self, m):
         ok = m.get("entered_tx") and m.get("gdo0_hiz") is not False

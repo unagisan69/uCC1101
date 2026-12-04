@@ -37,27 +37,35 @@ RX bandwidth (AGC target 42 dB, no frequency offset compensation), CC1101 asynch
 
 - **Flipper tab**: lists `.sub` files from `~/Flipper-Subs/` (recursively),
   shows their metadata/raw text and waveform, and replays supported files with
-  **Enter** or the Replay button. Drop or SFTP files into that folder and press
+  **Enter** or **Replay Selected**. **Replay Folder** replays every `.sub` file
+  in the highlighted file's folder, in filename order, skipping files that are
+  not replayable and logging each skip. Drop or SFTP files into that folder and press
   **Refresh**; a progress bar shows loading. **Max rows** defaults to 1000 so
   the tab opens quickly; raise it or use **Filter** to find other files. The
   first scan builds `flipper-sub-index.json` in the app directory; later
   refreshes only parse new or modified files, and an unchanged folder skips
-  rebuilding the list. The seeded collection is organized by the upstream
+  rebuilding the list. The cache version changed for expanded protocol support,
+  so the first refresh after upgrading re-scans once. The seeded collection is organized by the upstream
   category/device folders, with the UberGuidoZ collection under `UberGuidoZ/`.
 
 Use **Ctrl+1/2/3** to switch between Live, Library and Flipper. The **Spectrum**
 button always brings the Live tab forward before sweeping. The log pane at the
 bottom is larger and shows recent activity.
 
-Replayable files are `Protocol: RAW` or `Protocol: CAME` with
-`Preset: FuriHalSubGhzPresetOok650Async`. Frequency is taken from the file and
-may be anywhere in the CC1101 bands (300–348, 387–464 or 779–928 MHz); the
-radio returns to 433.92 MHz after replay. The first positive `RAW_Data` level
-is treated as the first mark; leading low/space time is omitted because radios
-idle low. CAME key files with 12, 18, 24, 25 or 42 bits are synthesized into
-the equivalent OOK pulse train using Flipper's 320/640 µs timing. Other
-protocols and presets are listed and viewable but marked not replayable in the
-**Replay** column, as are frequencies outside those bands.
+Replayable files are `Protocol: RAW` with an OOK preset (`Ook650Async` or
+`Ook270Async`), or key-based `Princeton`, `GateTX`, `Holtek`, `Holtek_HT12X`,
+`Intertechno_V3`, `KeeLoq`, `MegaCode`, `CAME`, `Nice FLO` and `SMC5326` files
+with an OOK preset. Frequency is taken from the file and may be anywhere in the
+CC1101 bands (300–348, 387–464 or 779–928 MHz); the radio returns to 433.92 MHz
+after replay. The first positive `RAW_Data` level is treated as the first mark;
+leading low/space time is omitted because radios idle low. OOK270 captures are
+replayed through the fixed OOK650 profile. Key-based protocols are synthesized
+into OOK pulse trains using Flipper's timings, with file `TE` used when
+present. CAME keys of any bit count are synthesized from the bit pattern.
+KeeLoq frames are replayed verbatim, so a captured rolling code may no longer
+be accepted by the receiver. FSK/custom presets, `Security+ 2.0`, `CAME TWEE`,
+`BinRAW` and weather-sensor protocols remain view-only, marked not replayable
+in the **Replay** column, as are frequencies outside those bands.
 All transmissions stay within the firmware's 8192-level / 4-second limits;
 repeats are reduced automatically if needed.
 
