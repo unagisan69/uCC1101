@@ -28,6 +28,12 @@ RX bandwidth (AGC target 42 dB, no frequency offset compensation), CC1101 asynch
   and repeat count after a confirmation dialog. Only replay captures of
   devices you own or are authorized to control.
 
+- **Library tab**: lists the saved captures in `~/CC1101-Captures/`, previews
+  each burst, and replays a selected burst (same confirmation, power and repeat
+  settings as the Live tab). Only captures with this exact profile and frequency
+  can be replayed. Rename works in place; Delete moves the file to
+  `~/CC1101-Captures/trash/`.
+
 Flipper `.sub` import is intentionally not supported.
 
 ## Files

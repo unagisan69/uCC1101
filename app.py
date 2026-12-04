@@ -114,7 +114,15 @@ class App:
         ttk.Spinbox(opts, from_=1, to=20, textvariable=self.repeat, width=4).pack(side="left", padx=(4, 12))
         ttk.Label(opts, textvariable=self.stats, style="Sub.TLabel").pack(side="right")
 
-        body = ttk.Frame(r, padding=(14, 4)); body.pack(fill="both", expand=True)
+        st.configure("TNotebook", background=BG, borderwidth=0)
+        st.configure("TNotebook.Tab", background="#162431", foreground=DIM, padding=(14, 4))
+        st.map("TNotebook.Tab", background=[("selected", "#214258")], foreground=[("selected", FG)])
+        self.tabs = ttk.Notebook(r); self.tabs.pack(fill="both", expand=True, padx=14, pady=(4, 0))
+        body = ttk.Frame(self.tabs, padding=(0, 6)); self.tabs.add(body, text="Live")
+        lib = ttk.Frame(self.tabs, padding=(0, 6)); self.tabs.add(lib, text="Library")
+        self.build_library(lib)
+        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.lib_refresh()
+                       if self.tabs.index("current") == 1 else None)
         left = ttk.Frame(body); left.pack(side="left", fill="both", expand=True)
         self.chart = tk.Canvas(left, bg=PANEL, height=230, highlightthickness=0)
         self.chart.pack(fill="both", expand=True, pady=(0, 6))
@@ -141,6 +149,11 @@ class App:
         self.btn["record"].state(["!disabled"] if c and self.rx_on else ["disabled"])
         self.btn["save"].state(["!disabled"] if self.capture else ["disabled"])
         self.btn["replay"].state(["!disabled"] if c and self.selected is not None else ["disabled"])
+        if hasattr(self, "lib_btn"):
+            ok = self.lib_doc is not None and self.lib_doc.get("_compatible")
+            self.lib_btn["replay"].state(["!disabled"] if c and ok and self.lib_sel is not None else ["disabled"])
+            for k in ("rename", "delete"):
+                self.lib_btn[k].state(["!disabled"] if self.lib_path else ["disabled"])
         self.rec_label.set("■ Stop rec" if self.recording else "● Record")
 
     def say(self, text):
@@ -390,16 +403,148 @@ class App:
         items = self.current()
         if self.selected is None or self.selected >= len(items):
             messagebox.showinfo("Replay", "Select a burst first."); return
-        b = items[self.selected]
+        self.transmit(items[self.selected]["pulses"], f"burst {self.selected + 1}")
+
+    def transmit(self, pulses, label):
+        if not self.ser or not self.device:
+            messagebox.showinfo("Replay", "Connect to the dongle first."); return
         rep = max(1, min(20, int(self.repeat.get()))); pw = int(self.power.get())
-        dur = sum(b["pulses"]) * rep / 1000
-        if not messagebox.askyesno("Transmit", f"Transmit burst {self.selected + 1} ({len(b['pulses'])} pulses) "
+        dur = sum(pulses) * rep / 1000
+        if not messagebox.askyesno("Transmit", f"Transmit {label} ({len(pulses)} pulses) "
                                    f"on {FREQ} MHz OOK at {pw} dBm, {rep}x (~{dur:.0f} ms)?\n\n"
                                    "Only transmit to devices you own or are authorized to control."):
             return
-        self.write({"cmd": "tx", "freq": FREQ, "profile": PROFILE, "pulses": b["pulses"],
+        self.write({"cmd": "tx", "freq": FREQ, "profile": PROFILE, "pulses": pulses,
                     "repeat": rep, "gap_us": 10000, "power_dbm": pw})
-        self.say(f"transmitting burst {self.selected + 1}…")
+        self.say(f"transmitting {label}…")
+
+    # ----------------------------------------------------------- library
+    def build_library(self, f):
+        self.lib_path = None; self.lib_doc = None; self.lib_sel = None
+        bar = ttk.Frame(f); bar.pack(fill="x", pady=(0, 6))
+        self.lib_btn = {}
+        for key, text, cmd, style in [("refresh", "Refresh", self.lib_refresh, "TButton"),
+                                      ("replay", "Replay burst", self.lib_replay, "Danger.TButton"),
+                                      ("rename", "Rename", self.lib_rename, "TButton"),
+                                      ("delete", "Delete", self.lib_delete, "TButton")]:
+            b = ttk.Button(bar, text=text, command=cmd, style=style); b.pack(side="left", padx=2)
+            self.lib_btn[key] = b
+        self.lib_info = tk.StringVar(value=f"Saved captures in {CAPTURE_DIR}")
+        ttk.Label(bar, textvariable=self.lib_info, style="Sub.TLabel").pack(side="left", padx=10)
+        st = ttk.Style()
+        st.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=FG, rowheight=22, borderwidth=0)
+        st.configure("Treeview.Heading", background="#162431", foreground=DIM, relief="flat")
+        st.map("Treeview", background=[("selected", "#214258")])
+        top = ttk.Frame(f); top.pack(fill="both", expand=True)
+        self.lib_files = ttk.Treeview(top, columns=("created", "bursts", "status"), show="tree headings",
+                                      selectmode="browse", height=8)
+        self.lib_files.heading("#0", text="Capture"); self.lib_files.column("#0", width=330)
+        for col, txt, w in (("created", "Saved", 150), ("bursts", "Bursts", 60), ("status", "Replay", 260)):
+            self.lib_files.heading(col, text=txt); self.lib_files.column(col, width=w, anchor="w")
+        self.lib_files.pack(side="left", fill="both", expand=True)
+        self.lib_files.bind("<<TreeviewSelect>>", self.lib_pick_file)
+        self.lib_bursts = tk.Listbox(top, bg=PANEL, fg=FG, selectbackground="#214258", relief="flat",
+                                     highlightthickness=0, width=46, font=("TkFixedFont", 9))
+        self.lib_bursts.pack(side="left", fill="y", padx=(8, 0))
+        self.lib_bursts.bind("<<ListboxSelect>>", self.lib_pick_burst)
+        self.lib_wave = tk.Canvas(f, bg=PANEL, height=170, highlightthickness=0)
+        self.lib_wave.pack(fill="x", pady=(6, 0))
+        self.lib_wave.bind("<Configure>", lambda e: self.lib_draw())
+
+    def lib_load(self, path):
+        doc = json.loads(path.read_text())
+        if doc.get("format") != "cc1101-monitor-capture":
+            raise ValueError("not a CC1101 Monitor capture")
+        doc["bursts"] = [b for b in doc.get("bursts", []) if b.get("pulses")]
+        ok = doc.get("profile") == PROFILE and abs(float(doc.get("freq_mhz", 0)) - FREQ) < 0.001
+        doc["_compatible"] = ok
+        doc["_status"] = "ready" if ok else f"other profile ({doc.get('profile')} @ {doc.get('freq_mhz')} MHz)"
+        return doc
+
+    def lib_refresh(self):
+        CAPTURE_DIR.mkdir(exist_ok=True)
+        keep = self.lib_path
+        self.lib_files.delete(*self.lib_files.get_children())
+        files = sorted(CAPTURE_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files:
+            try:
+                d = self.lib_load(p); created, n, status = d.get("created", "")[:19].replace("T", " "), len(d["bursts"]), d["_status"]
+            except Exception as e:
+                created, n, status = "", "", f"unreadable: {e}"[:60]
+            self.lib_files.insert("", "end", iid=str(p), text=p.stem, values=(created, n, status))
+        self.lib_info.set(f"{len(files)} saved captures in {CAPTURE_DIR}")
+        if keep and self.lib_files.exists(str(keep)):
+            self.lib_files.selection_set(str(keep))
+        else:
+            self.lib_path = None; self.lib_doc = None; self.lib_sel = None
+            self.lib_bursts.delete(0, "end"); self.lib_draw(); self.update_buttons()
+
+    def lib_pick_file(self, _e=None):
+        sel = self.lib_files.selection()
+        if not sel:
+            return
+        path = Path(sel[0])
+        try:
+            doc = self.lib_load(path)
+        except Exception as e:
+            self.lib_path, self.lib_doc = path, None
+            self.lib_bursts.delete(0, "end"); self.say(f"cannot read {path.name}: {e}"); self.update_buttons(); return
+        self.lib_path, self.lib_doc = path, doc
+        self.lib_bursts.delete(0, "end")
+        for i, b in enumerate(doc["bursts"]):
+            p = b["pulses"]
+            self.lib_bursts.insert("end", f"{i + 1:3d} {b.get('received', ''):8s} {len(p):4d}p {sum(p) / 1000:7.1f}ms {b.get('rssi') or 0:6.1f}dBm")
+        self.lib_sel = 0 if doc["bursts"] else None
+        if self.lib_sel is not None:
+            self.lib_bursts.selection_set(0)
+        self.lib_draw(); self.update_buttons()
+
+    def lib_pick_burst(self, _e=None):
+        sel = self.lib_bursts.curselection()
+        self.lib_sel = sel[0] if sel else None
+        self.lib_draw(); self.update_buttons()
+
+    def lib_draw(self):
+        pulses = None
+        if self.lib_doc and self.lib_sel is not None and self.lib_sel < len(self.lib_doc["bursts"]):
+            pulses = self.lib_doc["bursts"][self.lib_sel]["pulses"]
+        self.draw_pulses(self.lib_wave, pulses, f"{self.lib_path.stem if self.lib_path else ''} · burst {(self.lib_sel or 0) + 1}",
+                         "Pick a saved capture, then a burst")
+
+    def lib_replay(self):
+        if not (self.lib_doc and self.lib_doc["_compatible"] and self.lib_sel is not None):
+            return
+        self.transmit(self.lib_doc["bursts"][self.lib_sel]["pulses"], f"{self.lib_path.stem} burst {self.lib_sel + 1}")
+
+    def lib_rename(self):
+        if not self.lib_path:
+            return
+        win = tk.Toplevel(self.root); win.title("Rename capture"); win.configure(bg=BG); win.transient(self.root)
+        name = tk.StringVar(value=self.lib_path.stem)
+        ttk.Label(win, text="New name").pack(padx=12, pady=(12, 4), anchor="w")
+        e = ttk.Entry(win, textvariable=name, width=40); e.pack(padx=12); e.focus_set(); e.select_range(0, "end")
+
+        def done(_e=None):
+            new = "".join(ch for ch in name.get().strip() if ch.isalnum() or ch in " -_.").strip(" .")
+            if not new:
+                return
+            dst = self.lib_path.with_name(new + ".json")
+            if dst.exists() and dst != self.lib_path:
+                messagebox.showerror("Rename", f"{dst.name} already exists", parent=win); return
+            self.lib_path.rename(dst); self.say(f"renamed {self.lib_path.name} to {dst.name}")
+            self.lib_path = dst; win.destroy(); self.lib_refresh()
+        e.bind("<Return>", done)
+        ttk.Button(win, text="Rename", command=done).pack(pady=10)
+
+    def lib_delete(self):
+        if not self.lib_path:
+            return
+        if not messagebox.askyesno("Delete", f"Move {self.lib_path.name} to {CAPTURE_DIR / 'trash'}?"):
+            return
+        trash = CAPTURE_DIR / "trash"; trash.mkdir(exist_ok=True)
+        self.lib_path.rename(trash / self.lib_path.name)
+        self.say(f"moved {self.lib_path.name} to trash")
+        self.lib_path = None; self.lib_refresh()
 
     def tx_result(self, m):
         ok = m.get("entered_tx") and m.get("gdo0_hiz") is not False
@@ -453,12 +598,15 @@ class App:
             c.create_text(w - 10, 10, text=f"now {vals[-1]:.1f} dBm", fill=FG, anchor="e")
 
     def draw_wave(self):
-        c = self.wave; c.delete("all")
-        w = max(50, c.winfo_width()); h = max(50, c.winfo_height())
         items = self.current()
-        if self.selected is None or self.selected >= len(items):
-            c.create_text(w / 2, h / 2, text="Received bursts appear here (mark = high)", fill=DIM); return
-        p = items[self.selected]["pulses"]
+        p = items[self.selected]["pulses"] if self.selected is not None and self.selected < len(items) else None
+        self.draw_pulses(self.wave, p, f"burst {(self.selected or 0) + 1}", "Received bursts appear here (mark = high)")
+
+    def draw_pulses(self, c, p, label, empty):
+        c.delete("all")
+        w = max(50, c.winfo_width()); h = max(50, c.winfo_height())
+        if not p:
+            c.create_text(w / 2, h / 2, text=empty, fill=DIM); return
         total = sum(p) or 1
         x0, x1, yh, yl = 10, w - 10, 40, h - 30
         pts = [x0, yl]; t = 0
@@ -471,7 +619,7 @@ class App:
         marks = sorted(p[0::2]); spaces = sorted(p[1::2])
         med = lambda a: a[len(a) // 2] if a else 0
         c.create_text(10, 12, anchor="w", fill=FG,
-                      text=f"burst {self.selected + 1}: {len(p)} levels · {total / 1000:.1f} ms · "
+                      text=f"{label}: {len(p)} levels · {total / 1000:.1f} ms · "
                            f"mark min/med/max {marks[0] if marks else 0}/{med(marks)}/{marks[-1] if marks else 0} us · "
                            f"space min/med/max {spaces[0] if spaces else 0}/{med(spaces)}/{spaces[-1] if spaces else 0} us")
 
