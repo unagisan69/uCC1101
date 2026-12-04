@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CC1101 Monitor
+Comment=433 MHz spectrum monitor and capture tool
+Exec=/home/unagi/cc1101-app/.venv/bin/python /home/unagi/cc1101-app/app.py
+Icon=/home/unagi/.local/share/icons/cc1101-monitor.png
+Terminal=false
+Categories=Utility;HamRadio;Network;
+StartupNotify=true

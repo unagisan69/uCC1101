@@ -1,0 +1,61 @@
+# uConsole CC1101 Monitor
+
+Tkinter app for the RP2040-Zero + CC1101 (433M v2.0) dongle on a ClockworkPi
+uConsole. One radio profile: **`ook433-async-v1`**, 433.92 MHz OOK, 650 kHz
+RX bandwidth (AGC target 42 dB, no frequency offset compensation), CC1101 asynchronous serial mode.
+
+## What it does
+
+- **Connect**: checks the firmware files on the dongle (SHA-256) and copies
+  them if they differ, starts the service with
+  `mpremote connect id:53032847492b701c exec 'import cc1101_service'`
+  (the call times out on purpose because the service never returns), then
+  opens `/dev/serial/by-id/usb-MicroPython_Board_in_FS_mode_53032847492b701c-if00`.
+- **Spectrum**: RSSI sweep 432.92–434.92 MHz, retuning and recalibrating per
+  step. It is an RSSI scan, not a calibrated spectrum analyzer.
+- **Start RX / Stop**: live RSSI plus raw pulse bursts. GDO0 (GP2) carries the
+  demodulated data; PIO state machine 0 times every level in 1 µs units and
+  DMA streams it to a ring buffer, so edges are not lost while Python works.
+  A burst ends after 8 ms of silence and is shown only if it has at least
+  *Min pulses* levels and its peak RSSI is above *Squelch*.
+- **Record / Save / Open**: Record collects bursts; Save writes JSON to
+  `~/CC1101-Captures/`. Open only accepts captures made with the same profile
+  and frequency.
+- **TX check**: enters TX with the PA table set to 0x00 (nothing radiated),
+  confirms GDO0 is an input of the CC1101 in TX, and loops the PIO output back
+  into the capture state machine to measure timing error.
+- **Replay**: transmits the selected burst (mark/space µs) at the chosen power
+  and repeat count after a confirmation dialog. Only replay captures of
+  devices you own or are authorized to control.
+
+Flipper `.sub` import is intentionally not supported.
+
+## Files
+
+- `app.py` – GUI.
+- `firmware/cc1101_driver.py` – CC1101 SPI driver and register profile.
+- `firmware/cc1101_service.py` – JSON command service (not auto-started).
+- `firmware/boot.py` – minimal: only drives CSN (GP5) high.
+- `tools/bench.py` – headless tests: `info`, `sweep`, `rx SECONDS`, `txcheck`.
+
+The dongle must **not** have a `main.py`: an auto-starting service caused
+unstable USB before. The app warns if one exists.
+
+## Serial protocol (one JSON object per line)
+
+Host → dongle: `info`, `sweep {start, stop, step, rx_freq}`,
+`rx_start {freq, squelch, min_pulses, min_us, gap_us}`, `status`, `stop`,
+`tx_check`, `tx {freq, profile, pulses, repeat, gap_us, power_dbm}`.
+
+Dongle → host: `ready`, `info`, `sweep {freqs, rssi}`, `rx_started`,
+`status {rssi, edges, bursts, dropped, overruns}` (every 250 ms in RX),
+`burst {t, rssi, n, pulses}`, `tx_check` / `tx_done`, `stopped`, `error`.
+
+## Run on the uConsole
+
+```sh
+cd ~/cc1101-app
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+python3 app.py
+```
